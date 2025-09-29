@@ -1,0 +1,1057 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math' as math;
+import 'dart:ui' as ui;
+import 'package:flutter/material.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:pdf/pdf.dart';
+import 'package:pdf/widgets.dart' as pw;
+import 'package:printing/printing.dart';
+import 'package:share_plus/share_plus.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+void main() => runApp(const FormationApp());
+
+final ValueNotifier<bool> isAdmin = ValueNotifier(false);
+const String kAdminPinKey = 'admin_pin_hash';
+
+class FormationApp extends StatelessWidget {
+  const FormationApp({super.key});
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'Dance Formation',
+      theme: ThemeData(useMaterial3: true, colorSchemeSeed: Colors.blue),
+      home: const ProjectListScreen(),
+    );
+  }
+}
+
+/* ------------ Data Models ------------ */
+
+class Dancer {
+  Offset position;
+  String name;
+  int colorValue;
+  Dancer({required this.position, this.name = "", Color color = Colors.blue})
+      : colorValue = color.value;
+  Color get color => Color(colorValue);
+  Map<String, dynamic> toJson() =>
+      {'x': position.dx, 'y': position.dy, 'name': name, 'color': colorValue};
+  static Dancer fromJson(Map<String, dynamic> j) => Dancer(
+        position: Offset((j['x'] ?? 0.0) * 1.0, (j['y'] ?? 0.0) * 1.0),
+        name: (j['name'] ?? "") as String,
+        color: Color(j['color'] ?? Colors.blue.value),
+      );
+}
+
+class FreehandStroke {
+  final List<Offset> points;
+  final int colorValue;
+  FreehandStroke({required this.points, Color color = Colors.black})
+      : colorValue = color.value;
+  Color get color => Color(colorValue);
+  Map<String, dynamic> toJson() => {
+        'color': colorValue,
+        'pts': points.map((p) => {'x': p.dx, 'y': p.dy}).toList()
+      };
+  static FreehandStroke fromJson(Map<String, dynamic> j) => FreehandStroke(
+        points: ((j['pts'] ?? []) as List)
+            .map((e) =>
+                Offset((e['x'] ?? 0.0) * 1.0, (e['y'] ?? 0.0) * 1.0))
+            .toList(),
+        color: Color(j['color'] ?? Colors.black.value),
+      );
+}
+
+class Scene {
+  List<Dancer> dancers;
+  List<FreehandStroke> strokes;
+  Scene({List<Dancer>? dancers, List<FreehandStroke>? strokes})
+      : dancers = dancers ?? [],
+        strokes = strokes ?? [];
+  Map<String, dynamic> toJson() => {
+        'dancers': dancers.map((e) => e.toJson()).toList(),
+        'strokes': strokes.map((e) => e.toJson()).toList()
+      };
+  static Scene fromJson(Map<String, dynamic> j) => Scene(
+        dancers: ((j['dancers'] ?? []) as List)
+            .map((e) => Dancer.fromJson(e))
+            .toList(),
+        strokes: ((j['strokes'] ?? []) as List)
+            .map((e) => FreehandStroke.fromJson(e))
+            .toList(),
+      );
+  Scene copy() => Scene(
+        dancers: dancers
+            .map((d) =>
+                Dancer(position: d.position, name: d.name, color: d.color))
+            .toList(),
+        strokes: strokes
+            .map((s) => FreehandStroke(
+                points: List.of(s.points), color: s.color))
+            .toList(),
+      );
+}
+
+class LightType {
+  String id;
+  String name;
+  int colorValue;
+  double beamAngle;
+  LightType(
+      {required this.id,
+      required this.name,
+      Color color = Colors.amber,
+      this.beamAngle = 30})
+      : colorValue = color.value;
+  Color get color => Color(colorValue);
+  Map<String, dynamic> toJson() =>
+      {'id': id, 'name': name, 'color': colorValue, 'beam': beamAngle};
+  static LightType fromJson(Map<String, dynamic> j) => LightType(
+        id: j['id'] as String,
+        name: j['name'] as String,
+        color: Color(j['color'] ?? Colors.amber.value),
+        beamAngle: (j['beam'] ?? 30) * 1.0,
+      );
+}
+
+class Fixture {
+  String id;
+  String typeId;
+  Offset position;
+  double rotationDeg;
+  int count;
+  double intensity;
+  Fixture(
+      {required this.id,
+      required this.typeId,
+      required this.position,
+      this.rotationDeg = 0,
+      this.count = 1,
+      this.intensity = 1.0});
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'typeId': typeId,
+        'x': position.dx,
+        'y': position.dy,
+        'rot': rotationDeg,
+        'count': count,
+        'intensity': intensity
+      };
+  static Fixture fromJson(Map<String, dynamic> j) => Fixture(
+        id: j['id'] as String,
+        typeId: j['typeId'] as String,
+        position:
+            Offset((j['x'] ?? 0) * 1.0, (j['y'] ?? 0) * 1.0),
+        rotationDeg: (j['rot'] ?? 0) * 1.0,
+        count: (j['count'] ?? 1) as int,
+        intensity: (j['intensity'] ?? 1.0) * 1.0,
+      );
+}
+
+class ProjectData {
+  String name;
+  double stageWidthM;
+  double stageDepthM;
+  double pixelsPerMeter;
+  List<Scene> scenes;
+  List<LightType> lightTypes;
+  List<Fixture> fixtures;
+  ProjectData(
+      {required this.name,
+      this.stageWidthM = 10,
+      this.stageDepthM = 6,
+      this.pixelsPerMeter = 80,
+      List<Scene>? scenes,
+      List<LightType>? lightTypes,
+      List<Fixture>? fixtures})
+      : scenes = scenes ?? [Scene()],
+        lightTypes = lightTypes ?? [],
+        fixtures = fixtures ?? [];
+  Map<String, dynamic> toJson() => {
+        'name': name,
+        'stageWidthM': stageWidthM,
+        'stageDepthM': stageDepthM,
+        'ppm': pixelsPerMeter,
+        'scenes': scenes.map((e) => e.toJson()).toList(),
+        'lightTypes': lightTypes.map((e) => e.toJson()).toList(),
+        'fixtures': fixtures.map((e) => e.toJson()).toList()
+      };
+  static ProjectData fromJson(Map<String, dynamic> j) => ProjectData(
+        name: (j['name'] ?? 'Untitled') as String,
+        stageWidthM: (j['stageWidthM'] ?? 10) * 1.0,
+        stageDepthM: (j['stageDepthM'] ?? 6) * 1.0,
+        pixelsPerMeter: (j['ppm'] ?? 80) * 1.0,
+        scenes: ((j['scenes'] ?? []) as List)
+            .map((e) => Scene.fromJson(e))
+            .toList(),
+        lightTypes: ((j['lightTypes'] ?? []) as List)
+            .map((e) => LightType.fromJson(e))
+            .toList(),
+        fixtures: ((j['fixtures'] ?? []) as List)
+            .map((e) => Fixture.fromJson(e))
+            .toList(),
+      );
+}
+
+/* ------------ Project List ------------ */
+
+class ProjectListScreen extends StatefulWidget {
+  const ProjectListScreen({super.key});
+  @override
+  State<ProjectListScreen> createState() => _ProjectListScreenState();
+}
+
+class _ProjectListScreenState extends State<ProjectListScreen> {
+  List<FileSystemEntity> files = [];
+
+  @override
+  void initState() {
+    super.initState();
+    _loadFiles();
+  }
+
+  Future<Directory> _dir() async {
+    final d = await getApplicationDocumentsDirectory();
+    final dir = Directory("${d.path}/formations");
+    if (!await dir.exists()) await dir.create(recursive: true);
+    return dir;
+  }
+
+  Future<void> _loadFiles() async {
+    final dir = await _dir();
+    final list = await dir.list().toList();
+    list.sort((a, b) => a.path.compareTo(b.path));
+    setState(() =>
+        files = list.where((f) => f.path.endsWith(".json")).toList());
+  }
+
+  Future<void> _createNew() async {
+    final nameCtl = TextEditingController(text: "新規プロジェクト");
+    final wCtl = TextEditingController(text: "10");
+    final dCtl = TextEditingController(text: "6");
+    final ppmCtl = TextEditingController(text: "80");
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (_) => AlertDialog(
+        title: const Text("新規プロジェクト"),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(controller: nameCtl, decoration: const InputDecoration(labelText: "名前")),
+            Row(children: [
+              Expanded(child: TextField(controller: wCtl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: "幅 (m)"))),
+              const SizedBox(width: 8),
+              Expanded(child: TextField(controller: dCtl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: "奥行 (m)"))),
+            ]),
+            TextField(controller: ppmCtl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: "1m=px")),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text("キャンセル")),
+          ElevatedButton(onPressed: () => Navigator.pop(context, true), child: const Text("作成")),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    final proj = ProjectData(
+      name: nameCtl.text.trim().isEmpty ? "Untitled" : nameCtl.text.trim(),
+      stageWidthM: double.tryParse(wCtl.text) ?? 10,
+      stageDepthM: double.tryParse(dCtl.text) ?? 6,
+      pixelsPerMeter: double.tryParse(ppmCtl.text) ?? 80,
+    );
+    final dir = await _dir();
+    final path =
+        "${dir.path}/${proj.name}_${DateTime.now().millisecondsSinceEpoch}.json";
+    final file = File(path)..writeAsStringSync(jsonEncode(proj.toJson()));
+    await _loadFiles();
+    if (context.mounted) {
+      Navigator.push(context,
+          MaterialPageRoute(builder: (_) => FormationScreen(file: file)));
+    }
+  }
+
+  Future<File?> _pickProjectFile(BuildContext context) async {
+    if (files.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text("プロジェクトがありません")));
+      return null;
+    }
+    File? chosen;
+    await showDialog(
+      context: context,
+      builder: (_) => SimpleDialog(
+        title: const Text("プロジェクト選択"),
+        children: files
+            .map((e) {
+              final f = e as File;
+              return SimpleDialogOption(
+                onPressed: () {
+                  chosen = f;
+                  Navigator.pop(context);
+                },
+                child: Text(f.path.split("/").last),
+              );
+            })
+            .toList(),
+      ),
+    );
+    return chosen;
+  }
+
+  Future<void> _toggleAdmin(BuildContext context) async {
+    if (isAdmin.value) {
+      isAdmin.value = false;
+      ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text("管理者モードを解除しました")));
+      return;
+    }
+    final pinCtl = TextEditingController();
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (_) => AlertDialog(
+        title: const Text("管理者ログイン"),
+        content: TextField(
+          controller: pinCtl,
+          decoration: const InputDecoration(labelText: "PIN"),
+          obscureText: true,
+          keyboardType: TextInputType.number,
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text("キャンセル")),
+          ElevatedButton(onPressed: () => Navigator.pop(context, true), child: const Text("ログイン")),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    final prefs = await SharedPreferences.getInstance();
+    final saved = prefs.getString(kAdminPinKey);
+    if (saved == null || saved.isEmpty) {
+      await prefs.setString(kAdminPinKey, pinCtl.text);
+      isAdmin.value = true;
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text("PINを保存し、管理者モードに入りました")));
+      }
+    } else {
+      if (saved == pinCtl.text) {
+        isAdmin.value = true;
+        if (context.mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text("管理者モードです")));
+        }
+      } else {
+        if (context.mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text("PINが違います")));
+        }
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text("プロジェクト一覧"),
+        actions: [
+          ValueListenableBuilder<bool>(
+            valueListenable: isAdmin,
+            builder: (_, admin, __) => IconButton(
+              tooltip: admin ? "管理者モード解除" : "管理者ログイン",
+              icon: Icon(admin ? Icons.lock_open : Icons.lock),
+              onPressed: () => _toggleAdmin(context),
+            ),
+          ),
+          ValueListenableBuilder<bool>(
+            valueListenable: isAdmin,
+            builder: (_, admin, __) {
+              if (!admin) return const SizedBox.shrink();
+              return IconButton(
+                tooltip: "管理者ページ（照明）",
+                icon: const Icon(Icons.light_mode_outlined),
+                onPressed: () async {
+                  final file = await _pickProjectFile(context);
+                  if (file == null) return;
+                  if (context.mounted) {
+                    Navigator.push(context,
+                        MaterialPageRoute(builder: (_) => AdminLightingPage(file: file)));
+                  }
+                },
+              );
+            },
+          ),
+        ],
+      ),
+      body: ListView.separated(
+        itemCount: files.length,
+        separatorBuilder: (_, __) => const Divider(height: 1),
+        itemBuilder: (_, i) {
+          final f = files[i] as File;
+          final name = f.path.split("/").last;
+          return ListTile(
+            title: Text(name),
+            trailing: ValueListenableBuilder<bool>(
+              valueListenable: isAdmin,
+              builder: (_, admin, __) => admin
+                  ? IconButton(
+                      icon: const Icon(Icons.delete_outline),
+                      onPressed: () async { await f.delete(); _loadFiles(); })
+                  : const SizedBox.shrink(),
+            ),
+            onTap: () => Navigator.push(context,
+                MaterialPageRoute(builder: (_) => FormationScreen(file: f))),
+          );
+        },
+      ),
+      floatingActionButton: ValueListenableBuilder<bool>(
+        valueListenable: isAdmin,
+        builder: (_, admin, __) {
+          if (!admin) return const SizedBox.shrink();
+          return FloatingActionButton.extended(
+            onPressed: _createNew,
+            icon: const Icon(Icons.add),
+            label: const Text("新規"),
+          );
+        },
+      ),
+    );
+  }
+}
+
+/* ------------ Formation Editor ------------ */
+
+class FormationScreen extends StatefulWidget {
+  final File file;
+  const FormationScreen({super.key, required this.file});
+  @override
+  State<FormationScreen> createState() => _FormationScreenState();
+}
+
+class _FormationScreenState extends State<FormationScreen>
+    with SingleTickerProviderStateMixin {
+  late ProjectData project;
+  int currentScene = 0;
+  bool showPaths = true;
+  bool snapToGrid = true;
+  bool drawMode = false;
+  Color drawColor = Colors.black;
+
+  final GlobalKey repaintKey = GlobalKey();
+  final TransformationController _tc = TransformationController();
+  late AnimationController _anim;
+  double get t => _anim.value;
+  bool get hasNext => currentScene < project.scenes.length - 1;
+
+  @override
+  void initState() {
+    super.initState();
+    project = ProjectData.fromJson(jsonDecode(widget.file.readAsStringSync()));
+    _anim = AnimationController(vsync: this, duration: const Duration(seconds: 3))
+      ..addListener(() => setState(() {}));
+  }
+
+  @override
+  void dispose() {
+    _anim.dispose();
+    _tc.dispose();
+    super.dispose();
+  }
+
+  Future<void> _save() async {
+    await widget.file.writeAsString(jsonEncode(project.toJson()));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text("保存しました")));
+  }
+
+  double get gridM => 0.5;
+  double get gridPx => project.pixelsPerMeter * gridM;
+
+  double _currentScale() {
+    final m = _tc.value;
+    final sx = m.row0[0], sy = m.row1[1];
+    return (sx.abs() + sy.abs()) / 2.0;
+  }
+
+  Offset _snap(Offset p) {
+    if (!snapToGrid) return p;
+    double sx = (p.dx / gridPx).round() * gridPx;
+    double sy = (p.dy / gridPx).round() * gridPx;
+    return Offset(sx, sy);
+  }
+
+  List<Dancer> _interpolated() {
+    final cur = project.scenes[currentScene].dancers;
+    if (!hasNext) return cur;
+    final nxt = project.scenes[currentScene + 1].dancers;
+    final n = math.min(cur.length, nxt.length);
+    final out = <Dancer>[];
+    for (var i = 0; i < n; i++) {
+      final a = cur[i], b = nxt[i];
+      final pos = Offset(a.position.dx + (b.position.dx - a.position.dx) * t,
+          a.position.dy + (b.position.dy - a.position.dy) * t);
+      out.add(Dancer(position: pos, name: a.name.isEmpty ? "${i + 1}" : a.name, color: a.color));
+    }
+    if (cur.length > n) {
+      for (var i = n; i < cur.length; i++) out.add(cur[i]);
+    }
+    return out;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final stageSize = Size(
+        project.stageWidthM * project.pixelsPerMeter,
+        project.stageDepthM * project.pixelsPerMeter);
+    final dancers = (_anim.isAnimating || _anim.value > 0)
+        ? _interpolated()
+        : project.scenes[currentScene].dancers;
+
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(project.name),
+        actions: [
+          IconButton(tooltip: "保存", icon: const Icon(Icons.save_outlined), onPressed: _save),
+          IconButton(tooltip: "PNG出力", icon: const Icon(Icons.image_outlined), onPressed: _exportPNG),
+          IconButton(tooltip: "PDF出力", icon: const Icon(Icons.picture_as_pdf_outlined), onPressed: _exportPDF),
+          IconButton(tooltip: "矢印表示切替", icon: Icon(showPaths ? Icons.route : Icons.route_outlined), onPressed: () => setState(() => showPaths = !showPaths)),
+          IconButton(tooltip: "手描きモード", icon: Icon(drawMode ? Icons.gesture : Icons.gesture_outlined), onPressed: () => setState(() => drawMode = !drawMode)),
+        ],
+      ),
+      body: Column(
+        children: [
+          _topControls(),
+          Expanded(
+            child: Center(
+              child: Container(
+                decoration: BoxDecoration(border: Border.all(color: Colors.grey)),
+                child: InteractiveViewer(
+                  transformationController: _tc,
+                  minScale: 0.4,
+                  maxScale: 4.0,
+                  boundaryMargin: const EdgeInsets.all(200),
+                  child: RepaintBoundary(
+                    key: repaintKey,
+                    child: SizedBox(
+                      width: stageSize.width,
+                      height: stageSize.height,
+                      child: Stack(
+                        children: [
+                          CustomPaint(size: stageSize, painter: _GridPainter(ppm: project.pixelsPerMeter, gridPx: gridPx, widthM: project.stageWidthM, depthM: project.stageDepthM)),
+                          CustomPaint(size: stageSize, painter: _StrokePainter(project.scenes[currentScene].strokes)),
+                          if (showPaths && hasNext && !_anim.isAnimating)
+                            CustomPaint(size: stageSize, painter: _ArrowPainter(from: project.scenes[currentScene].dancers, to: project.scenes[currentScene + 1].dancers)),
+                          ...project.fixtures.map((f) {
+                            final t = project.lightTypes.firstWhere((lt) => lt.id == f.typeId, orElse: () => LightType(id: 'NA', name: 'N/A'));
+                            return Positioned(
+                              left: f.position.dx - 12, top: f.position.dy - 12,
+                              child: Transform.rotate(
+                                angle: f.rotationDeg * math.pi / 180,
+                                child: Column(children: [
+                                  Icon(Icons.flashlight_on, color: t.color, size: 24),
+                                  Text("×${f.count}", style: const TextStyle(fontSize: 10)),
+                                ]),
+                              ),
+                            );
+                          }),
+                          ...dancers.asMap().entries.map((e) => _buildDancerWidget(e.key, e.value)),
+                          if (drawMode) _drawCaptureLayer(stageSize),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+          _bottomBar(),
+        ],
+      ),
+      floatingActionButton: _fab(),
+    );
+  }
+
+  Widget _topControls() {
+    final wCtl = TextEditingController(text: project.stageWidthM.toStringAsFixed(1));
+    final dCtl = TextEditingController(text: project.stageDepthM.toStringAsFixed(1));
+    final ppmCtl = TextEditingController(text: project.pixelsPerMeter.toStringAsFixed(0));
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+      child: Row(children: [
+        const Text("ステージ:"), const SizedBox(width: 8),
+        SizedBox(width: 70, child: TextField(controller: wCtl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: "幅(m)"))),
+        const SizedBox(width: 8),
+        SizedBox(width: 70, child: TextField(controller: dCtl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: "奥行(m)"))),
+        const SizedBox(width: 8),
+        SizedBox(width: 90, child: TextField(controller: ppmCtl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: "1m=px"))),
+        const SizedBox(width: 8),
+        ValueListenableBuilder<bool>(
+          valueListenable: isAdmin,
+          builder: (_, admin, __) => ElevatedButton(
+            onPressed: admin ? () {
+              setState(() {
+                project.stageWidthM = double.tryParse(wCtl.text) ?? project.stageWidthM;
+                project.stageDepthM = double.tryParse(dCtl.text) ?? project.stageDepthM;
+                project.pixelsPerMeter = double.tryParse(ppmCtl.text) ?? project.pixelsPerMeter;
+              });
+            } : null,
+            child: const Text("適用"),
+          ),
+        ),
+        const Spacer(),
+        FilterChip(label: const Text("スナップ"), selected: snapToGrid, onSelected: (_) => setState(() => snapToGrid = !snapToGrid)),
+      ]),
+    );
+  }
+
+  Widget _buildDancerWidget(int index, Dancer d) {
+    final editable = !_anim.isAnimating;
+    return Positioned(
+      left: d.position.dx - 25, top: d.position.dy - 25,
+      child: GestureDetector(
+        onTap: editable ? () => _editDancer(index) : null,
+        onPanUpdate: editable ? (details) {
+          final scale = _currentScale();
+          final delta = details.delta / scale;
+          setState(() => project.scenes[currentScene].dancers[index].position =
+              _snap(project.scenes[currentScene].dancers[index].position + delta));
+        } : null,
+        child: Container(
+          width: 50, height: 50,
+          decoration: BoxDecoration(color: d.color, shape: BoxShape.circle, boxShadow: const [BoxShadow(blurRadius: 2, color: Colors.black26)]),
+          alignment: Alignment.center,
+          child: Text(d.name.isEmpty ? "${index + 1}" : d.name, style: const TextStyle(color: Colors.white, fontSize: 12), maxLines: 2, textAlign: TextAlign.center),
+        ),
+      ),
+    );
+  }
+
+  Widget _drawCaptureLayer(Size stageSize) {
+    final scene = project.scenes[currentScene];
+    List<Offset> current = [];
+    return Positioned.fill(
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onPanStart: (d) {
+          final pos = d.localPosition;
+          current = [pos];
+          setState(() => scene.strokes.add(FreehandStroke(points: current, color: drawColor)));
+        },
+        onPanUpdate: (d) {
+          final pos = d.localPosition;
+          setState(() => current.add(pos));
+        },
+        onPanEnd: (_) {},
+        child: Container(color: Colors.transparent),
+      ),
+    );
+  }
+
+  Widget _bottomBar() {
+    return Container(
+      color: Colors.grey[100],
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+      child: Row(children: [
+        Expanded(
+          child: SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(children: List.generate(project.scenes.length, (i) {
+              final sel = i == currentScene;
+              return Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 4),
+                child: ElevatedButton(
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: sel ? Colors.blue : Colors.grey,
+                    foregroundColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  ),
+                  onPressed: () {
+                    if (_anim.isAnimating) return;
+                    setState(() { currentScene = i; _anim.value = 0; });
+                  },
+                  child: Text("シーン ${i + 1}"),
+                ),
+              );
+            })),
+          ),
+        ),
+        IconButton(tooltip: "シーン複製", icon: const Icon(Icons.copy_all_outlined), onPressed: () {
+          if (_anim.isAnimating) return;
+          setState(() {
+            final clone = project.scenes[currentScene].copy();
+            project.scenes.insert(currentScene + 1, clone);
+            currentScene += 1; _anim.value = 0;
+          });
+        }),
+        IconButton(tooltip: "シーン追加", icon: const Icon(Icons.add_circle_outline), onPressed: () {
+          if (_anim.isAnimating) return;
+          setState(() {
+            project.scenes.add(Scene());
+            currentScene = project.scenes.length - 1; _anim.value = 0;
+          });
+        }),
+        const SizedBox(width: 6),
+        IconButton(tooltip: "再生/停止（現在→次）", icon: Icon(_anim.isAnimating ? Icons.stop_circle_outlined : Icons.play_circle_outline),
+          onPressed: () {
+            if (!hasNext) return;
+            if (_anim.isAnimating) _anim.stop(); else _anim.forward(from: 0);
+            setState(() {});
+          }),
+      ]),
+    );
+  }
+
+  Widget _fab() => FloatingActionButton.extended(
+      icon: const Icon(Icons.group_add_outlined), label: const Text("人数追加"), onPressed: _onBulkAdd);
+
+  Future<void> _onBulkAdd() async {
+    final countCtl = TextEditingController(text: "5");
+    final prefixCtl = TextEditingController(text: "A");
+    final spacingCtl = TextEditingController(text: "1.0");
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (_) => AlertDialog(
+        title: const Text("ダンサー一括追加"),
+        content: Column(mainAxisSize: MainAxisSize.min, children: [
+          TextField(controller: countCtl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: "人数")),
+          TextField(controller: prefixCtl, decoration: const InputDecoration(labelText: "名前プレフィックス（空でも可）")),
+          TextField(controller: spacingCtl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: "横間隔 (m)")),
+          const SizedBox(height: 8),
+          const Text("ステージ中央に横1列で追加します"),
+        ]),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text("キャンセル")),
+          ElevatedButton(onPressed: () => Navigator.pop(context, true), child: const Text("追加")),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    final n = int.tryParse(countCtl.text) ?? 0;
+    if (n <= 0) return;
+    final prefix = prefixCtl.text.trim();
+    final gapM = double.tryParse(spacingCtl.text) ?? 1.0;
+    final gapPx = gapM * project.pixelsPerMeter;
+    final stageW = project.stageWidthM * project.pixelsPerMeter;
+    final stageH = project.stageDepthM * project.pixelsPerMeter;
+    final startX = stageW / 2 - (n - 1) * gapPx / 2;
+    final y = stageH / 2;
+    setState(() {
+      for (int i = 0; i < n; i++) {
+        final name = prefix.isEmpty ? "" : "$prefix${i + 1}";
+        project.scenes[currentScene].dancers.add(
+          Dancer(position: _snap(Offset(startX + i * gapPx, y)), name: name, color: Colors.blue),
+        );
+      }
+    });
+  }
+
+  void _editDancer(int index) {
+    final d = project.scenes[currentScene].dancers[index];
+    final nameCtl = TextEditingController(text: d.name);
+    Color selected = d.color;
+    showDialog(
+      context: context,
+      builder: (_) => AlertDialog(
+        title: const Text("ダンサー編集"),
+        content: Column(mainAxisSize: MainAxisSize.min, children: [
+          TextField(controller: nameCtl, decoration: const InputDecoration(labelText: "名前")),
+          const SizedBox(height: 10),
+          Wrap(spacing: 8, children: [Colors.blue, Colors.red, Colors.green, Colors.orange, Colors.purple, Colors.black]
+            .map((c) => _colorChip(c, selected == c, () => selected = c))
+            .toList()),
+        ]),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context), child: const Text("キャンセル")),
+          TextButton(onPressed: () { setState(() => project.scenes[currentScene].dancers.removeAt(index)); Navigator.pop(context); }, child: const Text("削除", style: TextStyle(color: Colors.red))),
+          ElevatedButton(onPressed: () { setState(() { d.name = nameCtl.text; d.colorValue = selected.value; }); Navigator.pop(context); }, child: const Text("保存")),
+        ],
+      ),
+    );
+  }
+
+  Widget _colorChip(Color c, bool sel, VoidCallback onTap) => InkWell(
+    onTap: () { setState(onTap); },
+    child: Container(width: 26, height: 26,
+      decoration: BoxDecoration(color: c, shape: BoxShape.circle, border: Border.all(color: sel ? Colors.black : Colors.transparent, width: 2)),
+    ),
+  );
+
+  Future<void> _exportPNG() async {
+    try {
+      final boundary = repaintKey.currentContext!.findRenderObject() as RenderRepaintBoundary;
+      final image = await boundary.toImage(pixelRatio: 3.0);
+      final data = await image.toByteData(format: ui.ImageByteFormat.png);
+      final bytes = data!.buffer.asUint8List();
+      final dir = await getTemporaryDirectory();
+      final path = "${dir.path}/formation_${DateTime.now().millisecondsSinceEpoch}.png";
+      final f = File(path)..writeAsBytesSync(bytes);
+      await Share.shareXFiles([XFile(f.path)], text: "フォーメーションPNG");
+    } catch (e) {
+      _snack("PNG出力失敗: $e");
+    }
+  }
+
+  Future<void> _exportPDF() async {
+    try {
+      final boundary = repaintKey.currentContext!.findRenderObject() as RenderRepaintBoundary;
+      final image = await boundary.toImage(pixelRatio: 3.0);
+      final data = await image.toByteData(format: ui.ImageByteFormat.png);
+      final bytes = data!.buffer.asUint8List();
+      final pdf = pw.Document();
+      final img = pw.MemoryImage(bytes);
+      pdf.addPage(pw.Page(pageFormat: PdfPageFormat.a4, build: (_) => pw.Center(child: pw.FittedBox(child: pw.Image(img), fit: pw.BoxFit.contain))));
+      final dir = await getTemporaryDirectory();
+      final path = "${dir.path}/formation_${DateTime.now().millisecondsSinceEpoch}.pdf";
+      final f = File(path)..writeAsBytesSync(await pdf.save());
+      await Share.shareXFiles([XFile(f.path)], text: "フォーメーションPDF");
+    } catch (e) {
+      _snack("PDF出力失敗: $e");
+    }
+  }
+
+  void _snack(String msg) => ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+}
+
+/* ------------ Admin: Lighting ------------ */
+
+class AdminLightingPage extends StatefulWidget {
+  final File file;
+  const AdminLightingPage({super.key, required this.file});
+  @override
+  State<AdminLightingPage> createState() => _AdminLightingPageState();
+}
+
+class _AdminLightingPageState extends State<AdminLightingPage> {
+  late ProjectData project;
+  @override
+  void initState() {
+    super.initState();
+    project = ProjectData.fromJson(jsonDecode(widget.file.readAsStringSync()));
+  }
+  Future<void> _save() async {
+    await widget.file.writeAsString(jsonEncode(project.toJson()));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text("保存しました")));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final stageSize = Size(project.stageWidthM * project.pixelsPerMeter, project.stageDepthM * project.pixelsPerMeter);
+    return Scaffold(
+      appBar: AppBar(title: const Text("管理者ページ：照明管理"), actions: [IconButton(icon: const Icon(Icons.save_outlined), onPressed: _save)]),
+      body: Row(children: [
+        SizedBox(width: 320, child: Column(children: [
+          ListTile(title: const Text("照明種類"), trailing: IconButton(icon: const Icon(Icons.add), onPressed: _addLightType)),
+          Expanded(child: ListView.separated(
+            itemCount: project.lightTypes.length, separatorBuilder: (_, __) => const Divider(height: 1),
+            itemBuilder: (_, i) {
+              final t = project.lightTypes[i];
+              return ListTile(
+                leading: Icon(Icons.trip_origin, color: t.color),
+                title: Text(t.name), subtitle: Text("Beam ${t.beamAngle.round()}°"),
+                trailing: IconButton(icon: const Icon(Icons.delete_outline), onPressed: () => setState(() => project.lightTypes.removeAt(i))),
+                onTap: () => _editLightType(i),
+              );
+            },
+          )),
+        ])),
+        const VerticalDivider(width: 1),
+        Expanded(child: Column(children: [
+          ListTile(title: const Text("設置（Fixtures）"), trailing: IconButton(icon: const Icon(Icons.add_location_alt_outlined), onPressed: _addFixture)),
+          Expanded(child: Center(child: Container(
+            decoration: BoxDecoration(border: Border.all(color: Colors.grey)),
+            child: SizedBox(width: stageSize.width, height: stageSize.height, child: Stack(children: [
+              CustomPaint(size: stageSize, painter: _GridPainter(ppm: project.pixelsPerMeter, gridPx: project.pixelsPerMeter * 0.5, widthM: project.stageWidthM, depthM: project.stageDepthM)),
+              ...project.fixtures.asMap().entries.map((e) {
+                final i = e.key; final f = e.value;
+                final type = project.lightTypes.firstWhere((t) => t.id == f.typeId, orElse: () => LightType(id: 'NA', name: 'N/A'));
+                return Positioned(
+                  left: f.position.dx - 14, top: f.position.dy - 14,
+                  child: GestureDetector(
+                    onPanUpdate: (d) { setState(() { project.fixtures[i] = Fixture(id: f.id, typeId: f.typeId, position: f.position + d.delta, rotationDeg: f.rotationDeg, count: f.count, intensity: f.intensity); }); },
+                    onTap: () => _editFixture(i),
+                    child: Transform.rotate(angle: f.rotationDeg * math.pi / 180, child: Column(children: [
+                      Icon(Icons.flashlight_on, color: type.color),
+                      Text("×${f.count}", style: const TextStyle(fontSize: 10)),
+                    ])),
+                  ),
+                );
+              }),
+            ])),
+          ))),
+        ])),
+      ]),
+    );
+  }
+
+  void _addLightType() {
+    final nameCtl = TextEditingController(); double beam = 30; Color color = Colors.amber;
+    showDialog(context: context, builder: (_) => AlertDialog(
+      title: const Text("照明種類を追加"),
+      content: Column(mainAxisSize: MainAxisSize.min, children: [
+        TextField(controller: nameCtl, decoration: const InputDecoration(labelText: "名前（例：スポット）")),
+        const SizedBox(height: 8),
+        Row(children: [const Text("ビーム角"), const SizedBox(width: 8), Expanded(child: StatefulBuilder(builder: (ctx, setS) =>
+          Slider(value: beam, min: 5, max: 60, divisions: 11, label: "${beam.round()}°", onChanged: (v) => setS(() => beam = v)) ))]),
+        const SizedBox(height: 8),
+        Wrap(spacing: 8, children: [Colors.amber, Colors.blue, Colors.red, Colors.green, Colors.purple, Colors.white]
+          .map((c) => StatefulBuilder(builder: (ctx, setS) {
+            final selected = color == c;
+            return GestureDetector(
+              onTap: () => setS(() => color = c),
+              child: Container(width: 24, height: 24, decoration: BoxDecoration(color: c, shape: BoxShape.circle, border: Border.all(color: selected ? Colors.black : Colors.transparent, width: 2))),
+            );
+          })).toList()),
+      ]),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(context), child: const Text("キャンセル")),
+        ElevatedButton(onPressed: () { setState(() {
+          project.lightTypes.add(LightType(id: DateTime.now().millisecondsSinceEpoch.toString(), name: nameCtl.text.trim().isEmpty ? "Light" : nameCtl.text.trim(), color: color, beamAngle: beam));
+        }); Navigator.pop(context); }, child: const Text("追加")),
+      ],
+    ));
+  }
+
+  void _editLightType(int index) {
+    final t = project.lightTypes[index];
+    final nameCtl = TextEditingController(text: t.name);
+    double beam = t.beamAngle; Color color = t.color;
+    showDialog(context: context, builder: (_) => AlertDialog(
+      title: const Text("照明種類を編集"),
+      content: Column(mainAxisSize: MainAxisSize.min, children: [
+        TextField(controller: nameCtl, decoration: const InputDecoration(labelText: "名前")),
+        const SizedBox(height: 8),
+        Row(children: [const Text("ビーム角"), const SizedBox(width: 8), Expanded(child: StatefulBuilder(builder: (ctx, setS) =>
+          Slider(value: beam, min: 5, max: 60, divisions: 11, label: "${beam.round()}°", onChanged: (v) => setS(() => beam = v)) ))]),
+        const SizedBox(height: 8),
+        Wrap(spacing: 8, children: [Colors.amber, Colors.blue, Colors.red, Colors.green, Colors.purple, Colors.white]
+          .map((c) => StatefulBuilder(builder: (ctx, setS) {
+            final selected = color == c;
+            return GestureDetector(
+              onTap: () => setS(() => color = c),
+              child: Container(width: 24, height: 24, decoration: BoxDecoration(color: c, shape: BoxShape.circle, border: Border.all(color: selected ? Colors.black : Colors.transparent, width: 2))),
+            );
+          })).toList()),
+      ]),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(context), child: const Text("キャンセル")),
+        ElevatedButton(onPressed: () { setState(() {
+          project.lightTypes[index]
+            ..name = nameCtl.text.trim().isEmpty ? t.name : nameCtl.text.trim()
+            ..beamAngle = beam
+            ..colorValue = color.value;
+        }); Navigator.pop(context); }, child: const Text("保存")),
+      ],
+    ));
+  }
+
+  void _addFixture() {
+    if (project.lightTypes.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text("先に照明種類を追加してください")));
+      return;
+    }
+    String typeId = project.lightTypes.first.id; int count = 1; double rot = 0; double intensity = 1;
+    showDialog(context: context, builder: (_) => AlertDialog(
+      title: const Text("照明を追加（設置）"),
+      content: Column(mainAxisSize: MainAxisSize.min, children: [
+        DropdownButtonFormField<String>(value: typeId, items: project.lightTypes.map((t) => DropdownMenuItem(value: t.id, child: Text(t.name))).toList(), onChanged: (v) => typeId = v ?? typeId, decoration: const InputDecoration(labelText: "種類")),
+        TextFormField(initialValue: "$count", keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: "設置数"), onChanged: (v) => count = int.tryParse(v) ?? 1),
+        Row(children: [const Text("向き"), Expanded(child: StatefulBuilder(builder: (ctx, setS) => Slider(value: rot, min: -180, max: 180, label: "${rot.round()}°", onChanged: (v) => setS(() => rot = v)) ))]),
+        Row(children: [const Text("明るさ"), Expanded(child: StatefulBuilder(builder: (ctx, setS) => Slider(value: intensity, min: 0, max: 1, divisions: 10, label: intensity.toStringAsFixed(1), onChanged: (v) => setS(() => intensity = v)) ))]),
+        const SizedBox(height: 4), const Text("※ 位置は作成後にステージ上でドラッグできます"),
+      ]),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(context), child: const Text("キャンセル")),
+        ElevatedButton(onPressed: () { setState(() {
+          project.fixtures.add(Fixture(
+            id: DateTime.now().millisecondsSinceEpoch.toString(),
+            typeId: typeId,
+            position: Offset(project.stageWidthM * project.pixelsPerMeter / 2, project.stageDepthM * project.pixelsPerMeter / 2),
+            rotationDeg: rot, count: count, intensity: intensity,
+          ));
+        }); Navigator.pop(context); }, child: const Text("追加")),
+      ],
+    ));
+  }
+
+  void _editFixture(int index) {
+    final f = project.fixtures[index];
+    String typeId = f.typeId; int count = f.count; double rot = f.rotationDeg; double intensity = f.intensity;
+    showDialog(context: context, builder: (_) => AlertDialog(
+      title: const Text("照明を編集"),
+      content: Column(mainAxisSize: MainAxisSize.min, children: [
+        DropdownButtonFormField<String>(value: typeId, items: project.lightTypes.map((t) => DropdownMenuItem(value: t.id, child: Text(t.name))).toList(), onChanged: (v) => typeId = v ?? typeId, decoration: const InputDecoration(labelText: "種類")),
+        TextFormField(initialValue: "$count", keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: "設置数"), onChanged: (v) => count = int.tryParse(v) ?? count),
+        Row(children: [const Text("向き"), Expanded(child: StatefulBuilder(builder: (ctx, setS) => Slider(value: rot, min: -180, max: 180, label: "${rot.round()}°", onChanged: (v) => setS(() => rot = v)) ))]),
+        Row(children: [const Text("明るさ"), Expanded(child: StatefulBuilder(builder: (ctx, setS) => Slider(value: intensity, min: 0, max: 1, divisions: 10, label: intensity.toStringAsFixed(1), onChanged: (v) => setS(() => intensity = v)) ))]),
+      ]),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(context), child: const Text("キャンセル")),
+        TextButton(onPressed: () { setState(() => project.fixtures.removeAt(index)); Navigator.pop(context); }, child: const Text("削除", style: TextStyle(color: Colors.red))),
+        ElevatedButton(onPressed: () { setState(() {
+          project.fixtures[index] = Fixture(id: f.id, typeId: typeId, position: f.position, rotationDeg: rot, count: count, intensity: intensity);
+        }); Navigator.pop(context); }, child: const Text("保存")),
+      ],
+    ));
+  }
+}
+
+/* ------------ Painters ------------ */
+
+class _GridPainter extends CustomPainter {
+  final double ppm, gridPx, widthM, depthM;
+  _GridPainter({required this.ppm, required this.gridPx, required this.widthM, required this.depthM});
+  @override
+  void paint(Canvas canvas, Size size) {
+    final grid = Paint()..color = Colors.grey[300]!..strokeWidth = 1;
+    for (double x = 0; x <= size.width; x += gridPx) {
+      canvas.drawLine(Offset(x, 0), Offset(x, size.height), grid);
+    }
+    for (double y = 0; y <= size.height; y += gridPx) {
+      canvas.drawLine(Offset(0, y), Offset(size.width, y), grid);
+    }
+    final border = Paint()..color = Colors.grey[500]!..style = PaintingStyle.stroke..strokeWidth = 2;
+    canvas.drawRect(Offset.zero & size, border);
+  }
+  @override
+  bool shouldRepaint(covariant _GridPainter old) => old.ppm != ppm || old.gridPx != gridPx || old.widthM != widthM || old.depthM != depthM;
+}
+
+class _ArrowPainter extends CustomPainter {
+  final List<Dancer> from, to;
+  _ArrowPainter({required this.from, required this.to});
+  @override
+  void paint(Canvas canvas, Size size) {
+    final n = math.min(from.length, to.length);
+    final line = Paint()..color = Colors.black.withOpacity(0.7)..strokeWidth = 2;
+    for (int i = 0; i < n; i++) {
+      final a = from[i].position, b = to[i].position;
+      canvas.drawLine(a, b, line);
+      _arrowHead(canvas, a, b, line.color);
+    }
+  }
+  void _arrowHead(Canvas canvas, Offset from, Offset to, Color color) {
+    final angle = (to - from).direction; const head = 10.0;
+    final p1 = Offset(to.dx - head * math.cos(angle - 0.5), to.dy - head * math.sin(angle - 0.5));
+    final p2 = Offset(to.dx - head * math.cos(angle + 0.5), to.dy - head * math.sin(angle + 0.5));
+    final paint = Paint()..color = color..strokeWidth = 2;
+    canvas.drawLine(to, p1, paint); canvas.drawLine(to, p2, paint);
+  }
+  @override
+  bool shouldRepaint(covariant _ArrowPainter old) => old.from != from || old.to != to;
+}
+
+class _StrokePainter extends CustomPainter {
+  final List<FreehandStroke> strokes;
+  _StrokePainter(this.strokes);
+  @override
+  void paint(Canvas canvas, Size size) {
+    for (final s in strokes) {
+      if (s.points.length < 2) continue;
+      final p = Paint()..color = s.color..strokeWidth = 3..style = PaintingStyle.stroke;
+      final path = Path()..moveTo(s.points.first.dx, s.points.first.dy);
+      for (int i = 1; i < s.points.length; i++) { path.lineTo(s.points[i].dx, s.points[i].dy); }
+      canvas.drawPath(path, p);
+    }
+  }
+  @override
+  bool shouldRepaint(covariant _StrokePainter old) => old.strokes != strokes;
+}
